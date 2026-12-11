@@ -183,6 +183,68 @@ function TEST_replicated_pool() {
         grep 'cannot change to type erasure' || return 1
 }
 
+# Pool creation is refused when there are fewer CRUSH failure domains than
+# the pool size, unless a CRUSH rule / MSR parameters are given or
+# --yes-i-really-mean-it is passed.  OSDs only need to exist in the CRUSH
+# map, they do not need to be running.
+function TEST_pool_create_failure_domains() {
+    local dir=$1
+    run_mon $dir a || return 1
+
+    # 3 hosts with 2 OSDs each, only host0 has an ssd
+    local host osd
+    for host in 0 1 2 ; do
+        for osd in 0 1 ; do
+            local id=$(ceph osd new $(uuidgen)) || return 1
+            ceph osd crush add osd.$id 1.0 root=default host=host$host || return 1
+            if [ $host = 0 ] && [ $osd = 0 ] ; then
+                ceph osd crush rm-device-class osd.$id || return 1
+                ceph osd crush set-device-class ssd osd.$id || return 1
+            fi
+        done
+    done
+
+    # EC: 4 chunks across 3 hosts is refused
+    ceph osd erasure-code-profile set ec22 k=2 m=2 || return 1
+    ! ceph osd pool create ec22pool 1 1 erasure ec22 2> $dir/out || return 1
+    grep -q "requires at least 4 CRUSH failure domains of type 'host'" $dir/out || return 1
+    grep -q "only 3 are available" $dir/out || return 1
+    ! ceph osd pool ls | grep -q '^ec22pool$' || return 1
+
+    # ...unless overridden
+    ceph osd pool create ec22force 1 1 erasure ec22 --yes-i-really-mean-it || return 1
+
+    # EC: 3 chunks across 3 hosts is fine
+    ceph osd erasure-code-profile set ec21 k=2 m=1 || return 1
+    ceph osd pool create ec21pool 1 1 erasure ec21 || return 1
+
+    # EC: osd failure domain, 6 OSDs available
+    ceph osd erasure-code-profile set ec22osd k=2 m=2 crush-failure-domain=osd || return 1
+    ceph osd pool create ec22osdpool 1 1 erasure ec22osd || return 1
+    ceph osd erasure-code-profile set ec43osd k=4 m=3 crush-failure-domain=osd || return 1
+    ! ceph osd pool create ec43osdpool 1 1 erasure ec43osd 2> $dir/out || return 1
+    grep -q "of type 'osd'" $dir/out || return 1
+
+    # EC: device class restricts the usable hosts to 1
+    ceph osd erasure-code-profile set ecssd k=1 m=1 crush-device-class=ssd || return 1
+    ! ceph osd pool create ecssdpool 1 1 erasure ecssd 2> $dir/out || return 1
+    grep -q "device class 'ssd'" $dir/out || return 1
+
+    # EC: MSR parameters are not policed
+    ceph osd erasure-code-profile set ecmsr k=2 m=2 \
+        crush-osds-per-failure-domain=2 crush-num-failure-domains=2 || return 1
+    ceph osd pool create ecmsrpool 1 1 erasure ecmsr || return 1
+
+    # Replicated: uses osd_crush_chooseleaf_type (host here)
+    ceph config set mon osd_crush_chooseleaf_type 1 || return 1
+    ! ceph osd pool create rep4 1 1 replicated --size 4 2> $dir/out || return 1
+    grep -q "requires at least 4 CRUSH failure domains of type 'host'" $dir/out || return 1
+    ceph osd pool create rep3 1 1 replicated --size 3 || return 1
+    # an explicit rule is not policed
+    ceph osd pool create rep4rule 1 1 replicated replicated_rule --size 4 || return 1
+    ceph config rm mon osd_crush_chooseleaf_type || return 1
+}
+
 # A create resent before the first one is committed replies once the pool
 # exists
 function TEST_replicated_pool_create_resent() {
