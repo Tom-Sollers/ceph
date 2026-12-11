@@ -8535,6 +8535,143 @@ uint32_t OSDMonitor::get_osd_num_by_crush(int crush_rule)
   return crush_in_osds.size();
 }
 
+/*
+ * Basic sanity check for pool creation, aimed at novice users: make sure the
+ * CRUSH map has at least <pool size> failure domains (each containing at
+ * least one OSD of the requested device class) for a pool that will use a
+ * default or implicitly created CRUSH rule.
+ *
+ * The check is deliberately skipped when the user customises CRUSH placement
+ * (explicit rule, or MSR erasure code profile parameters), in stretch mode,
+ * and when the CRUSH root contains no OSDs at all (cluster not populated
+ * yet) - performing no check is better than a false positive.  Whether OSDs
+ * are up or in is ignored so that automation which adds OSDs and immediately
+ * creates a pool keeps working.
+ *
+ * Returns 0 if the pool can be placed or the check does not apply, -EAGAIN
+ * if the erasure code profile is still pending, or a negative error code
+ * with an explanation in ss otherwise.
+ */
+int OSDMonitor::check_pool_failure_domains(unsigned pool_type,
+                                           const string &erasure_code_profile,
+                                           bool user_specified_rule,
+                                           uint64_t repl_size,
+                                           ostream *ss)
+{
+  if (user_specified_rule || osdmap.stretch_mode_enabled) {
+    return 0;
+  }
+
+  unsigned size = 0, min_size = 0;
+  int r = prepare_pool_size(pool_type, erasure_code_profile, repl_size,
+                            &size, &min_size, ss);
+  if (r) {
+    return r;
+  }
+
+  CrushWrapper newcrush = _get_pending_crush();
+  string root_name = "default";
+  string device_class;
+  int fd_type;
+
+  if (pool_type == pg_pool_t::TYPE_REPLICATED) {
+    fd_type = g_conf().get_val<int64_t>("osd_crush_chooseleaf_type");
+  } else if (pool_type == pg_pool_t::TYPE_ERASURE) {
+    const auto &profile = osdmap.get_erasure_code_profile(erasure_code_profile);
+
+    // MSR style profiles customise placement - don't police them
+    for (const char *key : {"crush-osds-per-failure-domain",
+                            "crush-num-failure-domains"}) {
+      if (auto p = profile.find(key);
+          p != profile.end() && !p->second.empty() && p->second != "0") {
+        return 0;
+      }
+    }
+
+    string fd_name = "host"; // matches the erasure code plugin default
+    if (auto p = profile.find("crush-failure-domain"); p != profile.end()) {
+      fd_name = p->second;
+    }
+    if (auto p = profile.find("crush-root"); p != profile.end()) {
+      root_name = p->second;
+    }
+    if (auto p = profile.find("crush-device-class"); p != profile.end()) {
+      device_class = p->second;
+    }
+    fd_type = newcrush.get_type_id(fd_name);
+  } else {
+    return 0;
+  }
+
+  // Unknown type or root: leave it to rule creation to report the problem
+  if (fd_type < 0 || !newcrush.name_exists(root_name)) {
+    return 0;
+  }
+  int root = newcrush.get_item_id(root_name);
+
+  auto osd_matches = [&](int osd) {
+    if (device_class.empty()) {
+      return true;
+    }
+    const char *c = newcrush.get_item_class(osd);
+    return c && device_class == c;
+  };
+
+  // get_children_of_type returns OSDs directly when fd_type is 0 (osd)
+  vector<int> domains;
+  newcrush.get_children_of_type(root, fd_type, &domains);
+  unsigned num_domains = 0;
+  bool any_osds = false;
+  for (int domain : domains) {
+    if (domain >= 0) {
+      any_osds = true;
+      if (osd_matches(domain)) {
+        ++num_domains;
+      }
+      continue;
+    }
+    set<int> children;
+    newcrush.get_all_children(domain, &children);
+    bool usable = false;
+    for (int child : children) {
+      if (child >= 0) {
+        any_osds = true;
+        if (osd_matches(child)) {
+          usable = true;
+          break;
+        }
+      }
+    }
+    if (usable) {
+      ++num_domains;
+    }
+  }
+
+  if (!any_osds || num_domains >= size) {
+    return 0;
+  }
+
+  const char *type_name = newcrush.get_type_name(fd_type);
+  string fd_type_name = type_name ? type_name : std::to_string(fd_type);
+  *ss << "pool size " << size << " requires at least " << size
+      << " CRUSH failure domains of type '" << fd_type_name << "'";
+  if (!device_class.empty()) {
+    *ss << " containing OSDs of device class '" << device_class << "'";
+  }
+  *ss << " under root '" << root_name << "', but only " << num_domains
+      << " are available. ";
+  if (pool_type == pg_pool_t::TYPE_ERASURE) {
+    *ss << "Use an erasure code profile with a smaller k+m or a different "
+        << "crush-failure-domain (e.g. crush-failure-domain=osd), ";
+  } else {
+    *ss << "Use a smaller size or a CRUSH rule with a different failure "
+        << "domain, ";
+  }
+  *ss << "add more failure domains of type '" << fd_type_name
+      << "', or pass --yes-i-really-mean-it to create the pool anyway.";
+  return -EPERM;
+}
+
 int OSDMonitor::check_pg_num(int64_t pool,
                              int pg_num,
                              int size,
@@ -14902,6 +15039,22 @@ bool OSDMonitor::prepare_command_impl(MonOpRequestRef op,
          << "add the --yes-i-really-mean-it flag.";
       err = -EPERM;
       goto reply_no_propose;
+    }
+
+    // Refuse to create a pool that cannot be fully placed because there are
+    // fewer CRUSH failure domains than the pool size.  Only applies when the
+    // pool uses a default/implicit CRUSH rule.
+    if (!confirm) {
+      bool user_specified_rule = (pool_type == pg_pool_t::TYPE_ERASURE) ?
+        !implicit_rule_creation : !rule_name.empty();
+      err = check_pool_failure_domains(pool_type, erasure_code_profile,
+                                       user_specified_rule, repl_size, &ss);
+      if (err == -EAGAIN) {
+        goto wait;
+      }
+      if (err) {
+        goto reply_no_propose;
+      }
     }
 
     err = prepare_new_pool(poolstr,
