@@ -680,6 +680,7 @@ private:
                                 std::ostream *ss);
   uint32_t get_osd_num_by_crush(int crush_rule);
   int check_pg_num(int64_t pool, int pg_num, int size, int crush_rule, std::ostream* ss);
+  int check_pool_failure_domains(unsigned pool_type, const std::string &erasure_code_profile, bool user_specified_rule, uint64_t repl_size, std::ostream *ss);
   int prepare_new_pool(std::string& name,
                        int crush_rule,
                        const std::string &crush_rule_name,
