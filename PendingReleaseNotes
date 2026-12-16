@@ -1,5 +1,17 @@
 >=22.0.0
 
+* RADOS: ``ceph osd pool create`` now refuses to create a pool when the CRUSH
+  map contains fewer failure domains than the pool size (``k+m`` for erasure
+  coded pools, the number of replicas for replicated pools), because such a
+  pool would have undersized or incomplete PGs. The failure domain type is
+  taken from the erasure code profile's ``crush-failure-domain`` (default
+  ``host``) or from ``osd_crush_chooseleaf_type`` for replicated pools, and
+  only failure domains containing at least one OSD of the requested device
+  class are counted. The check is skipped when a CRUSH rule is specified, when
+  the erasure code profile sets ``crush-osds-per-failure-domain`` or
+  ``crush-num-failure-domains``, in stretch mode, and when the CRUSH root
+  contains no OSDs. Pass ``--yes-i-really-mean-it`` to create the pool anyway.
+
 * RBD: The ``schedule_time`` field in the output of
   ``rbd mirror snapshot schedule status`` and
   ``rbd trash purge schedule status`` has been renamed to
